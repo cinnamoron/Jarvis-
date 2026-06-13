@@ -1,0 +1,539 @@
+import os
+import re
+import json
+import ctypes
+import threading
+import webbrowser
+import requests
+import speech_recognition as sr
+import ollama
+import customtkinter as ctk
+
+try:
+    import screen_brightness_control as sbc
+except ImportError:
+    print("Missing library! Run: pip install screen-brightness-control")
+    exit()
+
+try:
+    import pyttsx3
+except ImportError:
+    print("Missing library! Run: pip install pyttsx3")
+    exit()
+
+from duckduckgo_search import DDGS
+
+APP_DB = "apps.json"
+
+SCAN_DIRS = [
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+    os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+    os.path.expandvars(r"%USERPROFILE%\Desktop"),
+    r"C:\Users\Public\Desktop",
+]
+
+SPECIAL_COMMANDS = {
+    "settings":  lambda: os.startfile("ms-settings:"),
+    "edge":      lambda: os.startfile("msedge.exe"),
+    "chatgpt":   lambda: webbrowser.open("https://chatgpt.com"),
+    "youtube":   lambda: webbrowser.open("https://youtube.com"),
+    "google":    lambda: webbrowser.open("https://google.com"),
+    "spotify":   lambda: os.startfile("spotify:"),  # This forces the Windows app to launch
+}
+
+# ---------------------------------------------------------------------------
+# VOICE OUTPUT (Thread-Safe Windows Fix)
+# ---------------------------------------------------------------------------
+def speak(text):
+    print(f"Jarvis: {text}")
+    
+    # Windows requires COM initialization when using voice in a background thread
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except ImportError:
+        pass 
+        
+    try:
+        # Initialize engine locally per thread
+        engine = pyttsx3.init()
+        engine.setProperty("rate", 170)
+        engine.say(text)
+        engine.runAndWait()
+    except Exception as e:
+        print(f"[Voice Error] Could not play audio: {e}")
+
+
+# ---------------------------------------------------------------------------
+# APP SCANNING & OPENING
+# ---------------------------------------------------------------------------
+def scan_apps():
+    apps = {}
+    print("Scanning installed applications and desktop shortcuts...")
+    for folder in SCAN_DIRS:
+        if not os.path.exists(folder):
+            continue
+        for root, dirs, files in os.walk(folder):
+            for file in files:
+                if file.endswith(".lnk") or file.endswith(".url"):
+                    name = os.path.splitext(file)[0].lower()
+                    path = os.path.join(root, file)
+                    if name not in apps:
+                        apps[name] = path
+    with open(APP_DB, "w", encoding="utf-8") as f:
+        json.dump(apps, f, indent=4)
+    print(f"Found {len(apps)} applications.")
+    return apps
+
+def load_apps():
+    if not os.path.exists(APP_DB):
+        return scan_apps()
+    with open(APP_DB, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def open_app(app_name, apps):
+    app_name = app_name.lower().strip()
+
+    if app_name in SPECIAL_COMMANDS:
+        print(f"Opening {app_name}...")
+        SPECIAL_COMMANDS[app_name]()
+        return True
+
+    target_path = None
+    target_name = None
+
+    if "genshin" in app_name:
+        for name, path in apps.items():
+            if "genshin" in name or "hoyoplay" in name:
+                target_path = path
+                target_name = name
+                break
+    elif app_name in apps:
+        target_path = apps[app_name]
+        target_name = app_name
+    else:
+        for name, path in apps.items():
+            if app_name in name:
+                target_path = path
+                target_name = name
+                break
+
+    if target_path:
+        print(f"Opening {target_name}...")
+        try:
+            os.startfile(target_path)
+            return True
+        except PermissionError:
+            print("Administrator privileges required. Requesting permission...")
+            ctypes.windll.shell32.ShellExecuteW(None, "runas", target_path, None, None, 1)
+            return True
+        except Exception as e:
+            print(f"Failed to open {target_name}. Error: {e}")
+            return False
+    else:
+        print(f"Could not find '{app_name}'. Try 'refresh apps' if recently installed.")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# HARDWARE CONTROLS
+# ---------------------------------------------------------------------------
+def set_brightness(level):
+    level = max(0, min(100, level))
+    try:
+        sbc.set_brightness(level)
+        print(f"Brightness set to {level}%")
+    except Exception as e:
+        print(f"Failed to set brightness. Error: {e}")
+
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP   = 0xAF
+
+def set_volume(target_level):
+    target_level = max(0, min(100, target_level))
+    print("Adjusting volume...")
+    for _ in range(50):
+        ctypes.windll.user32.keybd_event(VK_VOLUME_DOWN, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(VK_VOLUME_DOWN, 0, 2, 0)
+    for _ in range(target_level // 2):
+        ctypes.windll.user32.keybd_event(VK_VOLUME_UP, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(VK_VOLUME_UP, 0, 2, 0)
+    print(f"Volume set to approximately {target_level}%.")
+
+
+# ---------------------------------------------------------------------------
+# WALLPAPER
+# ---------------------------------------------------------------------------
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+}
+
+def _download_image(url):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        r.raise_for_status()
+        content_type = r.headers.get("Content-Type", "")
+        if "image" not in content_type and len(r.content) < 10_000:
+            return None
+        path = os.path.abspath("wallpaper.jpg")
+        with open(path, "wb") as f:
+            f.write(r.content)
+        return path
+    except Exception:
+        return None
+
+def _search_wallhaven(query):
+    search_url = (
+        "https://wallhaven.cc/api/v1/search"
+        f"?q={requests.utils.quote(query)}"
+        "&categories=110&purity=100&atleast=1920x1080&sorting=relevance"
+    )
+    try:
+        r = requests.get(search_url, headers=HEADERS, timeout=10)
+        r.raise_for_status()
+        for item in r.json().get("data", [])[:5]:
+            img_url = item.get("path")
+            if img_url:
+                path = _download_image(img_url)
+                if path:
+                    return path
+    except Exception:
+        pass
+    return None
+
+def _search_ddgs(query):
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.images(keywords=query + " wallpaper 1080p", max_results=10))
+        for item in results:
+            if item.get("width", 0) < 1280:
+                continue
+            path = _download_image(item.get("image", ""))
+            if path:
+                return path
+    except Exception:
+        pass
+    return None
+
+def search_wallpaper(query):
+    path = _search_wallhaven(query)
+    if path:
+        return path
+    return _search_ddgs(query)
+
+def set_wallpaper(path):
+    ctypes.windll.user32.SystemParametersInfoW(20, 0, path, 3)
+
+
+# ---------------------------------------------------------------------------
+# RULE-BASED PARSER (With "Please" Fix)
+# ---------------------------------------------------------------------------
+WORD_LEVELS = {
+    "max": 100, "maximum": 100, "full": 100, "highest": 100, "hundred": 100,
+    "min": 0,   "minimum": 0,   "zero": 0,   "lowest": 0,   "off": 0,
+    "mute": 0,
+}
+
+def _extract_level(text):
+    for word, val in WORD_LEVELS.items():
+        if word in text:
+            return val
+    m = re.search(r'\b(\d{1,3})\b', text)
+    if m:
+        return max(0, min(100, int(m.group(1))))
+    return None
+
+_VOL_WORDS    = {"volume", "vol", "sound", "audio", "speaker", "speakers"}
+_BRIGHT_WORDS = {"brightness", "bright", "screen", "display", "dim", "dimness"}
+_OPEN_WORDS   = {"open", "launch", "start", "run", "load", "show"}
+_WALL_WORDS   = {"wallpaper", "background", "desktop background", "wall paper"}
+
+def rule_parse(text):
+    t = text.lower().strip()
+    words = set(t.split())
+
+    if words & _VOL_WORDS:
+        level = _extract_level(t)
+        if level is not None:
+            return f"set volume {level}", f"Setting volume to {level} percent."
+
+    if words & _BRIGHT_WORDS:
+        level = _extract_level(t)
+        if level is not None:
+            return f"set brightness {level}", f"Setting brightness to {level} percent."
+
+    for kw in _WALL_WORDS:
+        if kw in t:
+            query = re.split(kw, t, maxsplit=1)[-1]
+            query = re.sub(r'\b(to|a|an|the|with|change|set|switch)\b', '', query).strip()
+            if query:
+                return f"set wallpaper {query}", f"Searching for a {query} wallpaper."
+            break
+
+    for kw in _OPEN_WORDS:
+        if t.startswith(kw + " ") or f" {kw} " in t:
+            app = re.split(r'\b' + kw + r'\b', t, maxsplit=1)[-1].strip()
+            # Strip polite words so "open discord please" just extracts "discord"
+            app = re.sub(r'\b(up|the|an|a|please|now|kindly|for me)\b', '', app).strip()
+            app = " ".join(app.split()) # Clean double spaces
+            if app:
+                return f"open {app}", f"Opening {app}."
+            break
+
+    if "refresh" in t and "app" in t:
+        return "refresh apps", "Refreshing app list."
+
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# AI FALLBACK
+# ---------------------------------------------------------------------------
+PROMPT = """You are a voice assistant command parser. The user gives a voice command.
+You must return ONLY a JSON object with exactly two keys: "command" and "speech".
+
+Rules:
+- "command" must be one of these exact formats (replace placeholders):
+    open APP_NAME
+    set volume N
+    set brightness N
+    set wallpaper QUERY
+    refresh apps
+    none
+- N must be an integer 0-100. Words like "max"=100, "min"/"mute"=0.
+- "speech" is a short spoken confirmation (one sentence).
+- If the user wants to open an app, extract just the app name.
+- Never use markdown. Never add extra keys. Only output the JSON.
+"""
+
+def process_ai(text):
+    try:
+        response = ollama.chat(
+            model="llama3.2",
+            messages=[
+                {"role": "system", "content": PROMPT},
+                {"role": "user",   "content": text},
+            ],
+            format="json",
+        )
+        raw = response.message.content
+    except Exception as e:
+        print(f"[Ollama Error] {e}")
+        return "none", "I couldn't reach my local AI engine. Ensure Ollama is running."
+
+    try:
+        clean = raw.strip().strip("```json").strip("```").strip()
+        data  = json.loads(clean)
+        
+        cmd = data.get("command")
+        spk = data.get("speech")
+        
+        command = str(cmd).strip() if cmd is not None else "none"
+        speech = str(spk).strip() if spk is not None else ""
+        
+        return command, speech
+        
+    except (json.JSONDecodeError, KeyError) as e:
+        print(f"[Parse Error] {raw!r} — {e}")
+        return "none", "I didn't understand that. Could you rephrase?"
+
+
+# ---------------------------------------------------------------------------
+# VOICE INPUT
+# ---------------------------------------------------------------------------
+def listen():
+    r = sr.Recognizer()
+    r.pause_threshold = 0.8
+    with sr.Microphone() as source:
+        r.adjust_for_ambient_noise(source, duration=0.5)
+        try:
+            audio = r.listen(source, timeout=8, phrase_time_limit=12)
+            return r.recognize_google(audio)
+        except (sr.WaitTimeoutError, sr.UnknownValueError, sr.RequestError):
+            return ""
+
+
+# ---------------------------------------------------------------------------
+# EXECUTE COMMAND
+# ---------------------------------------------------------------------------
+def execute(command, speech, apps):
+    if command == "refresh apps":
+        return scan_apps()
+
+    elif command.startswith("open "):
+        app_name = command[5:].strip()
+        open_app(app_name, apps)
+
+    elif command.startswith("set brightness "):
+        try:
+            level = int(command.split()[-1])
+            set_brightness(level)
+        except Exception:
+            pass
+
+    elif command.startswith("set volume "):
+        try:
+            level = int(command.split()[-1])
+            set_volume(level)
+        except ValueError:
+            pass
+
+    elif command.startswith("set wallpaper "):
+        query = command.replace("set wallpaper ", "", 1).strip()
+        path = search_wallpaper(query)
+        if path:
+            set_wallpaper(path)
+
+    return apps
+
+
+# ---------------------------------------------------------------------------
+# GRAPHICAL INTERFACE WRAPPER (Sleek Jarvis Aesthetic)
+# ---------------------------------------------------------------------------
+class JarvisUI(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        
+        self.title("Advanced Jarvis UI")
+        self.geometry("800x600")
+        
+        self.configure(fg_color="#0A0A0F") 
+        
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        self.main_frame = ctk.CTkFrame(
+            self, 
+            fg_color="#12121A",         
+            border_color="#00E5FF",     
+            border_width=2, 
+            corner_radius=15
+        )
+        self.main_frame.grid(row=0, column=0, padx=20, pady=20, sticky="nsew")
+        self.main_frame.grid_columnconfigure(0, weight=1)
+        self.main_frame.grid_rowconfigure(0, weight=1)
+
+        self.chat_display = ctk.CTkTextbox(
+            self.main_frame, 
+            fg_color="#050508",         
+            text_color="#00FFCC",       
+            state="disabled", 
+            wrap="word", 
+            font=("Consolas", 15), 
+            corner_radius=10,
+            border_color="#2A2A35",
+            border_width=1
+        )
+        self.chat_display.grid(row=0, column=0, padx=20, pady=(20, 10), sticky="nsew")
+
+        self.input_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
+        self.input_frame.grid(row=1, column=0, padx=20, pady=(0, 20), sticky="ew")
+        self.input_frame.grid_columnconfigure(0, weight=1)
+
+        self.entry = ctk.CTkEntry(
+            self.input_frame, 
+            placeholder_text="Awaiting command...", 
+            font=("Consolas", 14), 
+            height=45, 
+            fg_color="#0A0A0F", 
+            border_color="#00E5FF", 
+            text_color="white"
+        )
+        self.entry.grid(row=0, column=0, padx=(0, 10), sticky="ew")
+        self.entry.bind("<Return>", lambda event: self.handle_text_input())
+
+        self.send_btn = ctk.CTkButton(
+            self.input_frame, text="Send", width=80, height=45, 
+            font=("Consolas", 14, "bold"), fg_color="#0088CC", 
+            hover_color="#005588", command=self.handle_text_input
+        )
+        self.send_btn.grid(row=0, column=1, padx=(0, 10))
+
+        self.mic_btn = ctk.CTkButton(
+            self.input_frame, text="🎤 Listen", width=90, height=45, 
+            fg_color="#8B0000", hover_color="#660000", 
+            font=("Consolas", 14, "bold"), command=self.handle_voice_input
+        )
+        self.mic_btn.grid(row=0, column=2, padx=(0, 10))
+
+        self.voice_output_var = ctk.StringVar(value="on")
+        self.voice_toggle = ctk.CTkSwitch(
+            self.input_frame, text="Voice", font=("Consolas", 13, "bold"), 
+            text_color="#00E5FF", button_color="#00E5FF", 
+            progress_color="#0088CC", variable=self.voice_output_var, 
+            onvalue="on", offvalue="off"
+        )
+        self.voice_toggle.grid(row=0, column=3, padx=(10, 0))
+
+        self.apps = load_apps()
+        self.log_to_screen("System", "Advanced Jarvis online. Systems ready.")
+        
+        if self.voice_output_var.get() == "on":
+            threading.Thread(target=speak, args=("Advanced Jarvis online.",), daemon=True).start()
+
+    def log_to_screen(self, sender, message):
+        self.chat_display.configure(state="normal")
+        self.chat_display.insert("end", f"[{sender}] {message}\n\n")
+        self.chat_display.configure(state="disabled")
+        self.chat_display.yview("end")
+
+    def handle_text_input(self):
+        text = self.entry.get().strip()
+        if not text: return
+        
+        self.entry.delete(0, "end")
+        self.log_to_screen("You", text)
+        threading.Thread(target=self.process_command_thread, args=(text,), daemon=True).start()
+
+    def handle_voice_input(self):
+        self.log_to_screen("System", "Listening...")
+        self.mic_btn.configure(text="Listening...", fg_color="#ff4500")
+        threading.Thread(target=self.process_voice_thread, daemon=True).start()
+
+    def process_voice_thread(self):
+        text = listen()
+        self.mic_btn.configure(text="🎤 Listen", fg_color="#8B0000")
+        
+        if text:
+            self.log_to_screen("You (Voice)", text)
+            self.process_command_thread(text)
+        else:
+            self.log_to_screen("System", "Voice input timed out or failed.")
+
+    def process_command_thread(self, text):
+        if text.lower() in ["exit", "quit"]:
+            self.log_to_screen("Jarvis", "Shutting down. Goodbye.")
+            if self.voice_output_var.get() == "on":
+                speak("Shutting down. Goodbye.")
+            self.quit()
+            return
+
+        command, speech = rule_parse(text)
+
+        if command is None:
+            self.log_to_screen("System", "Parsing with Ollama...")
+            command, speech = process_ai(text)
+
+        # Guarantee a response
+        if not speech:
+            if command != "none":
+                speech = f"Executing command: {command}"
+            else:
+                speech = "I'm not sure how to respond to that. Could you rephrase?"
+
+        self.log_to_screen("Jarvis", speech)
+        
+        if self.voice_output_var.get() == "on":
+            speak(speech)
+
+        result = execute(command, speech, self.apps)
+        if isinstance(result, dict):
+            self.apps = result
+
+if __name__ == "__main__":
+    app = JarvisUI()
+    app.mainloop()
